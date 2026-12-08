@@ -1,0 +1,124 @@
+name: Publish to crates.io
+
+# Publishes the library crates (openconnect-sys, openconnect-core) to crates.io.
+# This workflow is intentionally MANUAL ONLY and fully decoupled from release.yml
+# (which only builds binaries and creates the GitHub Release on `v*` tags).
+#
+# Requirements:
+#   - Repository secret `CARGO_REGISTRY_TOKEN` (crates.io API token with publish-update scope).
+#   - (Recommended) GitHub Environment `crates-io` with required reviewers, so a real
+#     publish needs an explicit approval in addition to the manual dispatch.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (must equal v<workspace version>, e.g. v0.3.1, and be reachable from main)"
+        required: true
+        type: string
+      dry_run:
+        description: "Dry run only (package + verify, no upload)"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-crates-io
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Publish order matters: openconnect-core depends on openconnect-sys.
+  CRATES: "openconnect-sys openconnect-core"
+  # Verification builds use the mock FFI so CI does not need to build native libopenconnect.
+  # This only affects the local verify build, NOT the uploaded package (default feature stays `native`).
+  PUBLISH_FLAGS: "--no-default-features --features openconnect-sys/mock-ffi,openconnect-core/mock-ffi"
+
+jobs:
+  verify:
+    name: Verify ${{ inputs.tag }}
+    runs-on: ubuntu-latest
+    outputs:
+      pending: ${{ steps.pending.outputs.pending }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          fetch-depth: 0
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          components: clippy
+          cache: true
+
+      - name: Check tag matches workspace version and is on main
+        run: |
+          set -euo pipefail
+          for c in $CRATES; do
+            v=$(cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg c "$c" '.packages[] | select(.name == $c) | .version')
+            if [ "v$v" != "${{ inputs.tag }}" ]; then
+              echo "::error::$c version $v does not match tag ${{ inputs.tag }}"
+              exit 1
+            fi
+          done
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag ${{ inputs.tag }} is not reachable from main"
+            exit 1
+          fi
+
+      - name: Determine crates not yet on crates.io
+        id: pending
+        run: |
+          set -euo pipefail
+          version="${{ inputs.tag }}"
+          version="${version#v}"
+          pending=""
+          for c in $CRATES; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' \
+              -A "openconnect-rs-publish (github.com/${{ github.repository }})" \
+              "https://crates.io/api/v1/crates/$c/$version")
+            if [ "$code" = "200" ]; then
+              echo "::notice::$c $version already published, skipping"
+            else
+              pending="$pending -p $c"
+            fi
+          done
+          echo "pending=${pending# }" >> "$GITHUB_OUTPUT"
+          echo "Pending: ${pending:-<none>}"
+
+      - name: Tests (mock FFI)
+        run: cargo test -p openconnect-sys -p openconnect-core $PUBLISH_FLAGS
+
+      - name: Clippy (mock FFI)
+        run: cargo clippy -p openconnect-core --all-targets --no-default-features --features mock-ffi -- -D warnings
+
+      - name: cargo publish --dry-run
+        if: steps.pending.outputs.pending != ''
+        run: cargo publish --dry-run ${{ steps.pending.outputs.pending }} $PUBLISH_FLAGS
+
+  publish:
+    name: Publish ${{ inputs.tag }} to crates.io
+    needs: verify
+    if: ${{ !inputs.dry_run && needs.verify.outputs.pending != '' }}
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          cache: true
+
+      - name: cargo publish
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish ${{ needs.verify.outputs.pending }} $PUBLISH_FLAGS
